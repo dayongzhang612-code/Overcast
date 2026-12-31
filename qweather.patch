@@ -61,6 +61,268 @@ index d7756a0..7c906bd 100644
                              },
                          ) {
                              Text(stringResource(R.string.action_save))
+diff --git a/app/src/main/java/com/sameerasw/overcast/weather/provider/CaiyunProvider.kt b/app/src/main/java/com/sameerasw/overcast/weather/provider/CaiyunProvider.kt
+new file mode 100644
+index 0000000..46044f4
+--- /dev/null
++++ b/app/src/main/java/com/sameerasw/overcast/weather/provider/CaiyunProvider.kt
+@@ -0,0 +1,256 @@
++package com.sameerasw.overcast.weather.provider
++
++import com.sameerasw.overcast.OvercastApp
++import com.sameerasw.overcast.R
++import com.sameerasw.overcast.weather.conditionLabel
++import com.sameerasw.overcast.weather.model.AlertLevel
++import com.sameerasw.overcast.weather.model.AlertSeverity
++import com.sameerasw.overcast.weather.model.CityResult
++import com.sameerasw.overcast.weather.model.DailyForecast
++import com.sameerasw.overcast.weather.model.HourlyForecast
++import com.sameerasw.overcast.weather.model.WeatherAlert
++import com.sameerasw.overcast.weather.model.WeatherCondition
++import com.sameerasw.overcast.weather.model.WeatherExtras
++import com.sameerasw.overcast.weather.model.WeatherLocation
++import com.sameerasw.overcast.weather.model.WeatherSnapshot
++import org.json.JSONArray
++import org.json.JSONException
++import org.json.JSONObject
++import java.time.OffsetDateTime
++import java.time.format.DateTimeParseException
++import java.util.Locale
++import kotlin.math.roundToInt
++
++class CaiyunProvider : WeatherProvider {
++    override val id = "caiyun"
++    override val displayName = "彩云天气"
++    override val requiresApiKey = true
++    override val signupUrl = "https://platform.caiyunapp.com"
++    override val descriptionRes = R.string.provider_about_caiyun
++    override val attributionRes = R.string.provider_attribution_caiyun
++    override val hasAlerts = true
++
++    override suspend fun fetch(location: WeatherLocation, apiKey: String?): WeatherSnapshot {
++        val token = apiKey?.trim().orEmpty()
++        if (token.isEmpty()) throw WeatherProviderException(WeatherProviderException.Reason.INVALID_KEY)
++        // Caiyun takes longitude first.
++        val point = "%.4f,%.4f".format(Locale.US, location.longitude, location.latitude)
++        val url = "https://api.caiyunapp.com/v2.6/${ProviderHttp.encode(token)}/$point/weather" +
++            "?alert=true&dailysteps=7&hourlysteps=$MAX_FORECAST_HOURS&unit=metric:v2"
++        return try {
++            val json = JSONObject(ProviderHttp.get(url))
++            if (json.optString("status") != "ok") {
++                throw WeatherProviderException(WeatherProviderException.Reason.BAD_RESPONSE, json.optString("error"))
++            }
++            parse(json.getJSONObject("result"), location)
++        } catch (e: JSONException) {
++            throw WeatherProviderException(WeatherProviderException.Reason.BAD_RESPONSE, e.message)
++        }
++    }
++
++    override suspend fun searchCities(query: String, apiKey: String?): List<CityResult> =
++        ProviderHttp.searchCities(query)
++
++    private suspend fun parse(result: JSONObject, requested: WeatherLocation): WeatherSnapshot {
++        val now = System.currentTimeMillis()
++        val current = result.getJSONObject("realtime")
++        val daily = parseDaily(result.getJSONObject("daily"))
++        val today = daily.firstOrNull { it.dayMillis + DAY_MS > now }
++            ?: throw WeatherProviderException(WeatherProviderException.Reason.BAD_RESPONSE, "No daily forecast")
++
++        val temp = current.getDouble("temperature")
++        val skycon = current.optString("skycon")
++        val wind = current.optJSONObject("wind")
++        val place = if (requested.name == null) {
++            ProviderHttp.reverseGeocode(requested.latitude, requested.longitude)
++        } else {
++            null
++        }
++        return WeatherSnapshot(
++            locationName = requested.name ?: place?.first.orEmpty(),
++            region = place?.second.orEmpty(),
++            tempC = temp,
++            feelsLikeC = current.number("apparent_temperature") ?: temp,
++            condition = condition(skycon),
++            conditionText = text(skycon),
++            isDay = isDay(now, daily, skycon),
++            humidity = current.number("humidity")?.let { (it * 100).roundToInt() },
++            windKph = wind?.number("speed") ?: 0.0,
++            chanceOfRain = today.chanceOfRain,
++            highC = today.highC,
++            lowC = today.lowC,
++            hourly = parseHourly(result.getJSONObject("hourly"), daily, now),
++            alerts = parseAlerts(result.optJSONObject("alert")),
++            updatedAt = now,
++            providerId = id,
++            extras = WeatherExtras(
++                pressureHpa = current.number("pressure")?.div(100),
++                visibilityKm = current.number("visibility"),
++                cloudCover = current.number("cloudrate")?.let { (it * 100).roundToInt() },
++                uvIndex = current.optJSONObject("life_index")?.optJSONObject("ultraviolet")?.number("index"),
++                windDirectionDeg = wind?.number("direction"),
++                precipitationMm = current.optJSONObject("precipitation")?.optJSONObject("local")?.number("intensity"),
++                sunriseMillis = today.sunriseMillis,
++                sunsetMillis = today.sunsetMillis,
++            ),
++            daily = daily,
++        )
++    }
++
++    private fun parseDaily(json: JSONObject): List<DailyForecast> {
++        val temperature = json.getJSONArray("temperature")
++        return (0 until temperature.length()).mapNotNull { i ->
++            val t = temperature.getJSONObject(i)
++            val date = t.optString("date")
++            val start = time(date) ?: return@mapNotNull null
++            val astro = json.optJSONArray("astro")?.optJSONObject(i)
++            val day = json.optJSONArray("skycon_08h_20h")?.optJSONObject(i)
++                ?: json.optJSONArray("skycon")?.optJSONObject(i)
++            val night = json.optJSONArray("skycon_20h_32h")?.optJSONObject(i)
++            val wind = json.optJSONArray("wind")?.optJSONObject(i)
++            DailyForecast(
++                dayMillis = start,
++                highC = t.getDouble("max"),
++                lowC = t.getDouble("min"),
++                condition = condition(day?.optString("value").orEmpty()),
++                chanceOfRain = json.optJSONArray("precipitation")?.optJSONObject(i)?.number("probability")?.roundToInt() ?: 0,
++                windMaxKph = wind?.optJSONObject("max")?.number("speed"),
++                windDirectionDeg = wind?.optJSONObject("avg")?.number("direction"),
++                sunriseMillis = clock(date, astro?.optJSONObject("sunrise")?.optString("time")),
++                sunsetMillis = clock(date, astro?.optJSONObject("sunset")?.optString("time")),
++                nightCondition = night?.let { condition(it.optString("value")) },
++            )
++        }
++    }
++
++    private fun parseHourly(json: JSONObject, daily: List<DailyForecast>, now: Long): List<HourlyForecast> {
++        fun byTime(name: String): Map<String, JSONObject> {
++            val array = json.optJSONArray(name) ?: JSONArray()
++            return (0 until array.length()).map { array.getJSONObject(it) }.associateBy { it.optString("datetime") }
++        }
++        val skycons = byTime("skycon")
++        val feels = byTime("apparent_temperature")
++        val rain = byTime("precipitation")
++        val humidity = byTime("humidity")
++        val wind = byTime("wind")
++        val cloud = byTime("cloudrate")
++        val temperature = json.getJSONArray("temperature")
++        return (0 until temperature.length()).mapNotNull { i ->
++            val t = temperature.getJSONObject(i)
++            val key = t.optString("datetime")
++            val at = time(key) ?: return@mapNotNull null
++            if (at + HOUR_MS <= now) return@mapNotNull null
++            val skycon = skycons[key]?.optString("value").orEmpty()
++            HourlyForecast(
++                timeMillis = at,
++                tempC = t.getDouble("value"),
++                condition = condition(skycon),
++                isDay = isDay(at, daily, skycon),
++                chanceOfRain = rain[key]?.number("probability")?.roundToInt() ?: 0,
++                precipitationMm = rain[key]?.number("value"),
++                feelsLikeC = feels[key]?.number("value"),
++                humidity = humidity[key]?.number("value")?.let { (it * 100).roundToInt() },
++                windKph = wind[key]?.number("speed"),
++                windDirectionDeg = wind[key]?.number("direction"),
++                cloudCover = cloud[key]?.number("value")?.let { (it * 100).roundToInt() },
++            )
++        }.take(MAX_FORECAST_HOURS)
++    }
++
++    private fun parseAlerts(json: JSONObject?): List<WeatherAlert> {
++        val array = json?.optJSONArray("content") ?: return emptyList()
++        return (0 until array.length()).map { i ->
++            val a = array.getJSONObject(i)
++            val title = a.optString("title").ifBlank { a.optString("description") }
++            // The last two digits of the code are the colour level.
++            val level = when (a.optString("code").takeLast(2)) {
++                "01" -> AlertLevel.BLUE
++                "02" -> AlertLevel.YELLOW
++                "03" -> AlertLevel.ORANGE
++                "04" -> AlertLevel.RED
++                else -> null
++            }
++            WeatherAlert(
++                id = "$id:${a.optString("alertId").ifBlank { title }}",
++                event = title,
++                headline = title,
++                severity = when (level) {
++                    AlertLevel.BLUE -> AlertSeverity.MINOR
++                    AlertLevel.YELLOW -> AlertSeverity.MODERATE
++                    AlertLevel.ORANGE -> AlertSeverity.SEVERE
++                    AlertLevel.RED -> AlertSeverity.EXTREME
++                    null -> AlertSeverity.UNKNOWN
++                },
++                description = a.optString("description").trim(),
++                effectiveMillis = a.number("pubtimestamp")?.let { it.toLong() * 1000 },
++                expiresMillis = null,
++                source = a.optString("source").ifBlank { null },
++                knownLevel = level,
++            )
++        }.distinctBy { it.id }
++    }
++
++    private fun isDay(at: Long, daily: List<DailyForecast>, skycon: String): Boolean {
++        val day = daily.firstOrNull { at >= it.dayMillis && at < it.dayMillis + DAY_MS }
++        val rise = day?.sunriseMillis
++        val set = day?.sunsetMillis
++        return if (rise != null && set != null) at >= rise && at < set else !skycon.endsWith("_NIGHT")
++    }
++
++    private fun time(value: String): Long? = try {
++        OffsetDateTime.parse(value).toInstant().toEpochMilli()
++    } catch (_: DateTimeParseException) {
++        null
++    }
++
++    // Sunrise and sunset come as local HH:mm for the day given by date.
++    private fun clock(date: String, hourMinute: String?): Long? {
++        if (hourMinute.isNullOrBlank() || date.length < 16) return null
++        return time(date.substring(0, 11) + hourMinute + date.substring(16))
++    }
++
++    private fun JSONObject.number(name: String): Double? = optDouble(name).takeUnless { it.isNaN() }
++
++    private fun condition(skycon: String): WeatherCondition = when (skycon) {
++        "CLEAR_DAY", "CLEAR_NIGHT" -> WeatherCondition.CLEAR
++        "PARTLY_CLOUDY_DAY", "PARTLY_CLOUDY_NIGHT", "WIND" -> WeatherCondition.PARTLY_CLOUDY
++        "CLOUDY" -> WeatherCondition.CLOUDY
++        "LIGHT_HAZE", "MODERATE_HAZE", "HEAVY_HAZE", "FOG", "DUST", "SAND" -> WeatherCondition.FOG
++        "LIGHT_RAIN" -> WeatherCondition.DRIZZLE
++        "MODERATE_RAIN" -> WeatherCondition.RAIN
++        "HEAVY_RAIN", "STORM_RAIN" -> WeatherCondition.HEAVY_RAIN
++        "LIGHT_SNOW", "MODERATE_SNOW", "HEAVY_SNOW", "STORM_SNOW" -> WeatherCondition.SNOW
++        "SLEET" -> WeatherCondition.SLEET
++        "HAIL" -> WeatherCondition.HAIL
++        "THUNDER_SHOWER" -> WeatherCondition.THUNDERSTORM
++        else -> WeatherCondition.UNKNOWN
++    }
++
++    // Chinese keeps Caiyun's finer grades; other languages use the app's own labels.
++    private fun text(skycon: String): String {
++        val chinese = when (skycon) {
++            "LIGHT_HAZE" -> "轻度雾霾"
++            "MODERATE_HAZE" -> "中度雾霾"
++            "HEAVY_HAZE" -> "重度雾霾"
++            "LIGHT_RAIN" -> "小雨"
++            "MODERATE_RAIN" -> "中雨"
++            "HEAVY_RAIN" -> "大雨"
++            "STORM_RAIN" -> "暴雨"
++            "LIGHT_SNOW" -> "小雪"
++            "MODERATE_SNOW" -> "中雪"
++            "HEAVY_SNOW" -> "大雪"
++            "STORM_SNOW" -> "暴雪"
++            "DUST" -> "浮尘"
++            "SAND" -> "沙尘"
++            "WIND" -> "大风"
++            else -> null
++        }
++        return chinese?.takeIf { Locale.getDefault().language == "zh" }
++            ?: conditionLabel(OvercastApp.context, condition(skycon))
++    }
++
++    private companion object {
++        const val HOUR_MS = 60 * 60_000L
++        const val DAY_MS = 24 * HOUR_MS
++    }
++}
 diff --git a/app/src/main/java/com/sameerasw/overcast/weather/provider/QWeatherProvider.kt b/app/src/main/java/com/sameerasw/overcast/weather/provider/QWeatherProvider.kt
 new file mode 100644
 index 0000000..390399e
@@ -323,38 +585,301 @@ index 0000000..390399e
 +    }
 +}
 diff --git a/app/src/main/java/com/sameerasw/overcast/weather/provider/WeatherProvider.kt b/app/src/main/java/com/sameerasw/overcast/weather/provider/WeatherProvider.kt
-index fa4474e..6fd1b67 100644
+index fa4474e..8a79d1c 100644
 --- a/app/src/main/java/com/sameerasw/overcast/weather/provider/WeatherProvider.kt
 +++ b/app/src/main/java/com/sameerasw/overcast/weather/provider/WeatherProvider.kt
-@@ -48,6 +48,7 @@ object WeatherProviders {
-         AccuWeatherProvider(),
-         WeatherChannelProvider(),
-         YandexWeatherProvider(),
+@@ -35,19 +35,9 @@ class WeatherProviderException(val reason: Reason, message: String? = null) : Ex
+ object WeatherProviders {
+     val all: List<WeatherProvider> = listOf(
+         OpenMeteoProvider(),
+-        MetNorwayProvider(),
+-        NwsProvider(),
+-        ImgwProvider(),
+-        AemetProvider(),
+-        ImdProvider(),
+-        PirateWeatherProvider(),
+-        TomorrowIoProvider(),
+-        VisualCrossingProvider(),
+-        OpenWeatherMapProvider(),
+-        WeatherApiProvider(),
+-        AccuWeatherProvider(),
+-        WeatherChannelProvider(),
+-        YandexWeatherProvider(),
++        XiaomiProvider(),
 +        QWeatherProvider(),
++        CaiyunProvider(),
      )
  
      val default: WeatherProvider get() = all.first()
+diff --git a/app/src/main/java/com/sameerasw/overcast/weather/provider/XiaomiProvider.kt b/app/src/main/java/com/sameerasw/overcast/weather/provider/XiaomiProvider.kt
+new file mode 100644
+index 0000000..fcb9070
+--- /dev/null
++++ b/app/src/main/java/com/sameerasw/overcast/weather/provider/XiaomiProvider.kt
+@@ -0,0 +1,234 @@
++package com.sameerasw.overcast.weather.provider
++
++import com.sameerasw.overcast.OvercastApp
++import com.sameerasw.overcast.R
++import com.sameerasw.overcast.weather.conditionLabel
++import com.sameerasw.overcast.weather.model.AlertLevel
++import com.sameerasw.overcast.weather.model.AlertSeverity
++import com.sameerasw.overcast.weather.model.CityResult
++import com.sameerasw.overcast.weather.model.DailyForecast
++import com.sameerasw.overcast.weather.model.HourlyForecast
++import com.sameerasw.overcast.weather.model.WeatherAlert
++import com.sameerasw.overcast.weather.model.WeatherCondition
++import com.sameerasw.overcast.weather.model.WeatherExtras
++import com.sameerasw.overcast.weather.model.WeatherLocation
++import com.sameerasw.overcast.weather.model.WeatherSnapshot
++import org.json.JSONArray
++import org.json.JSONException
++import org.json.JSONObject
++import java.time.OffsetDateTime
++import java.time.format.DateTimeParseException
++import java.time.temporal.ChronoUnit
++import java.util.Locale
++import kotlin.math.roundToInt
++
++// The public interface behind Xiaomi Weather. It is undocumented and covers mainland China cities.
++class XiaomiProvider : WeatherProvider {
++    override val id = "xiaomi"
++    override val displayName = "小米天气"
++    override val requiresApiKey = false
++    override val signupUrl: String? = null
++    override val descriptionRes = R.string.provider_about_xiaomi
++    override val attributionRes = R.string.provider_attribution_xiaomi
++    override val hasAlerts = true
++
++    override suspend fun fetch(location: WeatherLocation, apiKey: String?): WeatherSnapshot {
++        val latitude = "%.3f".format(Locale.US, location.latitude)
++        val longitude = "%.3f".format(Locale.US, location.longitude)
++        return try {
++            val cities = JSONArray(ProviderHttp.get("$BASE/location/city/geo?latitude=$latitude&longitude=$longitude&locale=zh_cn"))
++            val city = (0 until cities.length()).map { cities.getJSONObject(it) }
++                .firstOrNull { it.optString("locationKey").startsWith("weathercn:") }
++                ?: throw WeatherProviderException(WeatherProviderException.Reason.BAD_RESPONSE, "小米天气不支持该位置")
++            val key = ProviderHttp.encode(city.getString("locationKey"))
++            val url = "$BASE/weather/all?latitude=$latitude&longitude=$longitude&locationKey=$key" +
++                "&days=15&appKey=weather20151024&sign=zUFJoAR2ZVrDy1vF3D07&isGlobal=false&isLocated=true&locale=zh_cn"
++            parse(JSONObject(ProviderHttp.get(url)), city, location)
++        } catch (e: JSONException) {
++            throw WeatherProviderException(WeatherProviderException.Reason.BAD_RESPONSE, e.message)
++        }
++    }
++
++    override suspend fun searchCities(query: String, apiKey: String?): List<CityResult> =
++        ProviderHttp.searchCities(query)
++
++    private fun parse(json: JSONObject, city: JSONObject, requested: WeatherLocation): WeatherSnapshot {
++        val now = System.currentTimeMillis()
++        val current = json.getJSONObject("current")
++        val daily = parseDaily(json.getJSONObject("forecastDaily"))
++        val today = daily.firstOrNull { it.dayMillis + DAY_MS > now }
++            ?: throw WeatherProviderException(WeatherProviderException.Reason.BAD_RESPONSE, "No daily forecast")
++
++        val temp = current.getJSONObject("temperature").getString("value").toDoubleOrNull()
++            ?: throw WeatherProviderException(WeatherProviderException.Reason.BAD_RESPONSE, "No temperature")
++        val code = current.optString("weather")
++        val wind = current.optJSONObject("wind")
++        return WeatherSnapshot(
++            locationName = requested.name ?: city.optString("name"),
++            region = city.optString("affiliation"),
++            tempC = temp,
++            feelsLikeC = current.measure("feelsLike") ?: temp,
++            condition = condition(code),
++            conditionText = text(code),
++            isDay = isDay(now, daily),
++            humidity = current.measure("humidity")?.roundToInt(),
++            windKph = wind?.measure("speed") ?: 0.0,
++            chanceOfRain = today.chanceOfRain,
++            highC = today.highC,
++            lowC = today.lowC,
++            hourly = parseHourly(json.optJSONObject("forecastHourly"), daily, now),
++            alerts = parseAlerts(json.optJSONArray("alerts")),
++            updatedAt = now,
++            providerId = id,
++            extras = WeatherExtras(
++                pressureHpa = current.measure("pressure"),
++                visibilityKm = current.measure("visibility"),
++                uvIndex = current.number("uvIndex"),
++                windDirectionDeg = wind?.measure("direction"),
++                sunriseMillis = today.sunriseMillis,
++                sunsetMillis = today.sunsetMillis,
++            ),
++            daily = daily,
++        )
++    }
++
++    // Temperature pairs are high and low; weather pairs are day and night.
++    private fun parseDaily(json: JSONObject): List<DailyForecast> {
++        val temperature = json.getJSONObject("temperature").getJSONArray("value")
++        val weather = json.getJSONObject("weather").getJSONArray("value")
++        val sun = json.optJSONObject("sunRiseSet")?.optJSONArray("value")
++        val rain = json.optJSONObject("precipitationProbability")?.optJSONArray("value")
++        val speed = json.optJSONObject("wind")?.optJSONObject("speed")?.optJSONArray("value")
++        val published = parseTime(json.optString("pubTime"))
++        return (0 until temperature.length()).mapNotNull { i ->
++            val t = temperature.getJSONObject(i)
++            val rise = sun?.optJSONObject(i)?.let { parseTime(it.optString("from")) }
++            val set = sun?.optJSONObject(i)?.let { parseTime(it.optString("to")) }
++            val date = rise ?: published?.plusDays(i.toLong()) ?: return@mapNotNull null
++            val w = weather.optJSONObject(i)
++            DailyForecast(
++                dayMillis = date.truncatedTo(ChronoUnit.DAYS).toInstant().toEpochMilli(),
++                highC = t.number("from") ?: return@mapNotNull null,
++                lowC = t.number("to") ?: return@mapNotNull null,
++                condition = condition(w?.optString("from").orEmpty()),
++                chanceOfRain = rain?.optString(i)?.toDoubleOrNull()?.roundToInt() ?: 0,
++                windMaxKph = speed?.optJSONObject(i)?.number("from"),
++                sunriseMillis = rise?.toInstant()?.toEpochMilli(),
++                sunsetMillis = set?.toInstant()?.toEpochMilli(),
++                nightCondition = w?.let { condition(it.optString("to")) },
++            )
++        }
++    }
++
++    // Hourly values carry no time of their own: they count up from the series pubTime.
++    private fun parseHourly(json: JSONObject?, daily: List<DailyForecast>, now: Long): List<HourlyForecast> {
++        val series = json?.optJSONObject("temperature") ?: return emptyList()
++        val temperature = series.optJSONArray("value") ?: return emptyList()
++        val start = parseTime(series.optString("pubTime"))?.toInstant()?.toEpochMilli() ?: return emptyList()
++        val weatherSeries = json.optJSONObject("weather")
++        val weather = weatherSeries?.optJSONArray("value")
++        val weatherStart = weatherSeries?.let { parseTime(it.optString("pubTime")) }?.toInstant()?.toEpochMilli() ?: start
++        val windArray = json.optJSONObject("wind")?.optJSONArray("value") ?: JSONArray()
++        val winds = (0 until windArray.length()).map { windArray.getJSONObject(it) }
++            .associateBy { parseTime(it.optString("datetime"))?.toInstant()?.toEpochMilli() }
++        return (0 until temperature.length()).mapNotNull { i ->
++            val at = start + i * HOUR_MS
++            if (at + HOUR_MS <= now) return@mapNotNull null
++            val code = weather?.optString(((at - weatherStart) / HOUR_MS).toInt()).orEmpty()
++            val wind = winds[at]
++            HourlyForecast(
++                timeMillis = at,
++                tempC = temperature.optString(i).toDoubleOrNull() ?: return@mapNotNull null,
++                condition = condition(code),
++                isDay = isDay(at, daily),
++                // There is only a daily probability, so each hour takes its day's.
++                chanceOfRain = dayOf(at, daily)?.chanceOfRain ?: 0,
++                windKph = wind?.number("speed"),
++                windDirectionDeg = wind?.number("direction"),
++            )
++        }.take(MAX_FORECAST_HOURS)
++    }
++
++    private fun parseAlerts(array: JSONArray?): List<WeatherAlert> {
++        if (array == null) return emptyList()
++        return (0 until array.length()).map { i ->
++            val a = array.getJSONObject(i)
++            val title = a.optString("title").ifBlank { a.optString("type") }
++            val level = AlertLevel.fromText(a.optString("level")) ?: AlertLevel.fromText(title)
++            WeatherAlert(
++                id = "$id:${a.optString("alertId").ifBlank { title }}",
++                event = a.optString("type").ifBlank { title },
++                headline = title,
++                severity = when (level) {
++                    AlertLevel.BLUE -> AlertSeverity.MINOR
++                    AlertLevel.YELLOW -> AlertSeverity.MODERATE
++                    AlertLevel.ORANGE -> AlertSeverity.SEVERE
++                    AlertLevel.RED -> AlertSeverity.EXTREME
++                    null -> AlertSeverity.UNKNOWN
++                },
++                description = a.optString("detail").trim(),
++                effectiveMillis = parseTime(a.optString("pubTime"))?.toInstant()?.toEpochMilli(),
++                expiresMillis = null,
++                knownLevel = level,
++            )
++        }.distinctBy { it.id }
++    }
++
++    private fun dayOf(at: Long, daily: List<DailyForecast>): DailyForecast? =
++        daily.firstOrNull { at >= it.dayMillis && at < it.dayMillis + DAY_MS }
++
++    private fun isDay(at: Long, daily: List<DailyForecast>): Boolean {
++        val day = dayOf(at, daily)
++        val rise = day?.sunriseMillis
++        val set = day?.sunsetMillis
++        if (rise != null && set != null) return at >= rise && at < set
++        // China Standard Time.
++        return ((at + 8 * HOUR_MS) % DAY_MS) / HOUR_MS in 6..18
++    }
++
++    private fun parseTime(value: String): OffsetDateTime? = try {
++        OffsetDateTime.parse(value)
++    } catch (_: DateTimeParseException) {
++        null
++    }
++
++    private fun JSONObject.number(name: String): Double? = optString(name).toDoubleOrNull()
++
++    // Readings arrive as {"unit": ..., "value": "..."}.
++    private fun JSONObject.measure(name: String): Double? = optJSONObject(name)?.number("value")
++
++    private fun condition(code: String): WeatherCondition = when (code.toIntOrNull()) {
++        0 -> WeatherCondition.CLEAR
++        1 -> WeatherCondition.PARTLY_CLOUDY
++        2 -> WeatherCondition.CLOUDY
++        3, 8, 21 -> WeatherCondition.RAIN
++        4, 5 -> WeatherCondition.THUNDERSTORM
++        6, 19 -> WeatherCondition.SLEET
++        7 -> WeatherCondition.DRIZZLE
++        9, 10, 11, 12, 22, 23, 24, 25 -> WeatherCondition.HEAVY_RAIN
++        13, 14, 15, 16, 17, 26, 27, 28 -> WeatherCondition.SNOW
++        18, 20, 29, 30, 31, 53 -> WeatherCondition.FOG
++        else -> WeatherCondition.UNKNOWN
++    }
++
++    private fun text(code: String): String {
++        val chinese = NAMES[code.toIntOrNull()]
++        return chinese?.takeIf { Locale.getDefault().language == "zh" }
++            ?: conditionLabel(OvercastApp.context, condition(code))
++    }
++
++    private companion object {
++        const val BASE = "https://weatherapi.market.xiaomi.com/wtr-v3"
++        const val HOUR_MS = 60 * 60_000L
++        const val DAY_MS = 24 * HOUR_MS
++
++        val NAMES = mapOf(
++            0 to "晴", 1 to "多云", 2 to "阴", 3 to "阵雨", 4 to "雷阵雨", 5 to "雷阵雨伴有冰雹",
++            6 to "雨夹雪", 7 to "小雨", 8 to "中雨", 9 to "大雨", 10 to "暴雨", 11 to "大暴雨",
++            12 to "特大暴雨", 13 to "阵雪", 14 to "小雪", 15 to "中雪", 16 to "大雪", 17 to "暴雪",
++            18 to "雾", 19 to "冻雨", 20 to "沙尘暴", 21 to "小到中雨", 22 to "中到大雨",
++            23 to "大到暴雨", 24 to "暴雨到大暴雨", 25 to "大暴雨到特大暴雨", 26 to "小到中雪",
++            27 to "中到大雪", 28 to "大到暴雪", 29 to "浮尘", 30 to "扬沙", 31 to "强沙尘暴", 53 to "霾",
++        )
++    }
++}
 diff --git a/app/src/main/res/values-zh-rCN/strings.xml b/app/src/main/res/values-zh-rCN/strings.xml
-index 91282be..bc80d1e 100644
+index 91282be..fd8eb20 100644
 --- a/app/src/main/res/values-zh-rCN/strings.xml
 +++ b/app/src/main/res/values-zh-rCN/strings.xml
-@@ -589,4 +589,7 @@
+@@ -589,4 +589,11 @@
      <string name="restore_message">这将替换当前设置和已保存的地点。此设备上的 API 密钥保持不变。</string>
      <string name="restore_done">数据已恢复</string>
      <string name="restore_failed">无法恢复此文件</string>
 +    <string name="provider_about_qweather">和风天气的预报和官方预警，需要填写 API Host 和 API KEY。</string>
 +    <string name="provider_attribution_qweather">数据来自和风天气</string>
 +    <string name="weather_api_host_title">API Host</string>
++    <string name="provider_about_caiyun">彩云天气的预报和预警，需要填写 Token。</string>
++    <string name="provider_attribution_caiyun">数据来自彩云天气</string>
++    <string name="provider_about_xiaomi">小米天气数据，仅支持中国大陆城市，无需密钥。</string>
++    <string name="provider_attribution_xiaomi">数据来自小米天气</string>
  </resources>
 diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
-index fc68c16..8e3e258 100644
+index fc68c16..c3adde9 100644
 --- a/app/src/main/res/values/strings.xml
 +++ b/app/src/main/res/values/strings.xml
-@@ -920,4 +920,7 @@
+@@ -920,4 +920,11 @@
      <string name="ai_chatgpt_models_failed">Unable to retrieve available models. Try again.</string>
      <string name="ai_chatgpt_revoke_failed">Signed out locally. Remote revocation could not be confirmed; manage access in ChatGPT.</string>
      <string name="ai_chatgpt_browser_wait">Complete ChatGPT sign-in in your browser.</string>
 +    <string name="provider_about_qweather">Forecasts and official warnings from QWeather. Needs your API host and API key.</string>
 +    <string name="provider_attribution_qweather">Data from QWeather</string>
 +    <string name="weather_api_host_title">API host</string>
++    <string name="provider_about_caiyun">Forecasts and official warnings from Caiyun. Needs your token.</string>
++    <string name="provider_attribution_caiyun">Data from Caiyun</string>
++    <string name="provider_about_xiaomi">Xiaomi Weather data for mainland China. No key needed.</string>
++    <string name="provider_attribution_xiaomi">Data from Xiaomi Weather</string>
  </resources>
