@@ -1,0 +1,360 @@
+diff --git a/app/src/main/java/com/sameerasw/overcast/ui/features/weather/LocationSettingsUI.kt b/app/src/main/java/com/sameerasw/overcast/ui/features/weather/LocationSettingsUI.kt
+index d7756a0..7c906bd 100644
+--- a/app/src/main/java/com/sameerasw/overcast/ui/features/weather/LocationSettingsUI.kt
++++ b/app/src/main/java/com/sameerasw/overcast/ui/features/weather/LocationSettingsUI.kt
+@@ -69,6 +69,7 @@ import com.sameerasw.overcast.weather.location.DeviceLocationSource
+ import com.sameerasw.overcast.weather.model.WeatherError
+ import com.sameerasw.overcast.weather.model.WeatherLocation
+ import com.sameerasw.overcast.weather.provider.OpenMeteoModels
++import com.sameerasw.overcast.weather.provider.QWeatherProvider
+ import com.sameerasw.overcast.weather.provider.WeatherProviders
+ import com.sameerasw.overcast.weather.radar.RadarException
+ import com.sameerasw.overcast.weather.radar.RadarProviders
+@@ -96,6 +97,8 @@ internal fun LocationSettingsUI() {
+     var refreshMinutes by remember { mutableIntStateOf(settings.getWeatherRefreshMinutes()) }
+     var savedKey by remember { mutableStateOf(settings.getWeatherApiKey(providerId).orEmpty()) }
+     var keyInput by remember { mutableStateOf(savedKey) }
++    var savedHost by remember { mutableStateOf(settings.getWeatherApiKey(QWeatherProvider.HOST_PREF).orEmpty()) }
++    var hostInput by remember { mutableStateOf(savedHost) }
+     var keyVisible by remember { mutableStateOf(false) }
+     var savedLogin by remember { mutableStateOf(settings.getWeatherLogin(providerId) ?: EMPTY_LOGIN) }
+     var emailInput by remember { mutableStateOf(savedLogin.first) }
+@@ -286,6 +289,21 @@ internal fun LocationSettingsUI() {
+                             shape = RoundedCornerShape(16.dp),
+                         )
+                     }
++                    if (provider.id == "qweather") {
++                        OutlinedTextField(
++                            value = hostInput,
++                            onValueChange = { hostInput = it.trim() },
++                            modifier = Modifier.fillMaxWidth(),
++                            singleLine = true,
++                            label = { Text(stringResource(R.string.weather_api_host_title)) },
++                            keyboardOptions = KeyboardOptions(
++                                keyboardType = KeyboardType.Uri,
++                                autoCorrectEnabled = false,
++                                imeAction = ImeAction.Next,
++                            ),
++                            shape = RoundedCornerShape(16.dp),
++                        )
++                    }
+                     OutlinedTextField(
+                         value = keyInput,
+                         onValueChange = { keyInput = it.trim() },
+@@ -337,6 +355,10 @@ internal fun LocationSettingsUI() {
+                                     settings.setWeatherLogin(providerId, emailInput, passwordInput)
+                                     savedLogin = emailInput to passwordInput
+                                 }
++                                if (provider.id == "qweather") {
++                                    settings.setWeatherApiKey(QWeatherProvider.HOST_PREF, hostInput)
++                                    savedHost = hostInput
++                                }
+                                 settings.setWeatherApiKey(providerId, keyInput)
+                                 savedKey = keyInput
+                                 refreshNow()
+@@ -345,7 +367,7 @@ internal fun LocationSettingsUI() {
+                                 val fields = listOf(emailInput, passwordInput, keyInput)
+                                 fields != listOf(savedLogin.first, savedLogin.second, savedKey) && fields.map { it.isEmpty() }.distinct().size == 1
+                             } else {
+-                                keyInput != savedKey
++                                keyInput != savedKey || (provider.id == "qweather" && hostInput != savedHost)
+                             },
+                         ) {
+                             Text(stringResource(R.string.action_save))
+diff --git a/app/src/main/java/com/sameerasw/overcast/weather/provider/QWeatherProvider.kt b/app/src/main/java/com/sameerasw/overcast/weather/provider/QWeatherProvider.kt
+new file mode 100644
+index 0000000..390399e
+--- /dev/null
++++ b/app/src/main/java/com/sameerasw/overcast/weather/provider/QWeatherProvider.kt
+@@ -0,0 +1,255 @@
++package com.sameerasw.overcast.weather.provider
++
++import com.sameerasw.overcast.OvercastApp
++import com.sameerasw.overcast.R
++import com.sameerasw.overcast.data.repository.SettingsRepository
++import com.sameerasw.overcast.weather.model.AlertLevel
++import com.sameerasw.overcast.weather.model.AlertSeverity
++import com.sameerasw.overcast.weather.model.CityResult
++import com.sameerasw.overcast.weather.model.DailyForecast
++import com.sameerasw.overcast.weather.model.HourlyForecast
++import com.sameerasw.overcast.weather.model.WeatherAlert
++import com.sameerasw.overcast.weather.model.WeatherCondition
++import com.sameerasw.overcast.weather.model.WeatherExtras
++import com.sameerasw.overcast.weather.model.WeatherLocation
++import com.sameerasw.overcast.weather.model.WeatherSnapshot
++import org.json.JSONException
++import org.json.JSONObject
++import java.time.OffsetDateTime
++import java.time.format.DateTimeParseException
++import java.util.Calendar
++import java.util.Locale
++import kotlin.math.roundToInt
++
++class QWeatherProvider : WeatherProvider {
++    override val id = "qweather"
++    override val displayName = "和风天气"
++    override val requiresApiKey = true
++    override val signupUrl = "https://console.qweather.com"
++    override val descriptionRes = R.string.provider_about_qweather
++    override val attributionRes = R.string.provider_attribution_qweather
++    override val hasAlerts = true
++
++    override suspend fun fetch(location: WeatherLocation, apiKey: String?): WeatherSnapshot {
++        val key = apiKey?.trim().orEmpty()
++        val host = SettingsRepository(OvercastApp.context).getWeatherApiKey(HOST_PREF)
++            .orEmpty().trim().removePrefix("https://").removePrefix("http://").trimEnd('/')
++        if (key.isEmpty() || host.isEmpty()) {
++            throw WeatherProviderException(WeatherProviderException.Reason.INVALID_KEY)
++        }
++        val point = "%.2f/%.2f".format(Locale.US, location.latitude, location.longitude)
++        val lang = language()
++
++        suspend fun load(path: String, query: String = ""): JSONObject =
++            JSONObject(ProviderHttp.get("https://$host/$path/$point?lang=$lang$query", mapOf("X-QW-Api-Key" to key)))
++
++        return try {
++            val current = load("weather/v1/current")
++            val hours = load("weather/v1/hourly", "&hours=$MAX_FORECAST_HOURS")
++            val days = load("weather/v1/daily", "&days=7")
++            // Alerts are optional, so a failure here must not hide the forecast.
++            val alerts = try {
++                parseAlerts(load("weatheralert/v1/current"))
++            } catch (_: WeatherProviderException) {
++                emptyList()
++            } catch (_: JSONException) {
++                emptyList()
++            }
++            parse(current, hours, days, alerts, location)
++        } catch (e: JSONException) {
++            throw WeatherProviderException(WeatherProviderException.Reason.BAD_RESPONSE, e.message)
++        }
++    }
++
++    override suspend fun searchCities(query: String, apiKey: String?): List<CityResult> =
++        ProviderHttp.searchCities(query)
++
++    private suspend fun parse(
++        current: JSONObject,
++        hours: JSONObject,
++        days: JSONObject,
++        alerts: List<WeatherAlert>,
++        requested: WeatherLocation,
++    ): WeatherSnapshot {
++        val now = System.currentTimeMillis()
++        val dayArray = days.getJSONArray("days")
++        val daily = (0 until dayArray.length()).mapNotNull { i ->
++            val d = dayArray.getJSONObject(i)
++            val start = time(d.optString("forecastStartTime")) ?: return@mapNotNull null
++            val dayPart = d.optJSONObject("daytime")
++            val night = d.optJSONObject("nighttime")
++            val astro = d.optJSONObject("astro")
++            DailyForecast(
++                dayMillis = start,
++                highC = d.getJSONObject("temperatureMax").getDouble("value"),
++                lowC = d.getJSONObject("temperatureMin").getDouble("value"),
++                condition = condition(dayPart ?: night),
++                chanceOfRain = maxOf(chance(dayPart) ?: 0, chance(night) ?: 0),
++                windMaxKph = speed(dayPart?.optJSONObject("wind")?.optJSONObject("speed")),
++                windGustMaxKph = speed(dayPart?.optJSONObject("windGustMax")),
++                uvIndex = d.number("uvIndexMax"),
++                sunriseMillis = time(astro?.optString("sunrise")),
++                sunsetMillis = time(astro?.optString("sunset")),
++                nightCondition = night?.let { condition(it) },
++            )
++        }
++        val today = daily.firstOrNull { it.dayMillis + DAY_MS > now }
++            ?: throw WeatherProviderException(WeatherProviderException.Reason.BAD_RESPONSE, "No daily forecast")
++
++        val hourArray = hours.getJSONArray("hours")
++        val hourly = (0 until hourArray.length()).mapNotNull { i ->
++            val h = hourArray.getJSONObject(i)
++            val at = time(h.optString("forecastTime")) ?: return@mapNotNull null
++            if (at + HOUR_MS <= now) return@mapNotNull null
++            val wind = h.optJSONObject("wind")
++            HourlyForecast(
++                timeMillis = at,
++                tempC = h.getJSONObject("temperature").getDouble("value"),
++                condition = condition(h),
++                isDay = isDay(at, daily),
++                chanceOfRain = chance(h) ?: 0,
++                precipitationMm = h.optJSONObject("precipitation")?.optJSONObject("amount")?.number("value"),
++                feelsLikeC = h.optJSONObject("feelsLike")?.number("value"),
++                humidity = percent(h, "humidity"),
++                windKph = speed(wind?.optJSONObject("speed")),
++                windGustKph = speed(h.optJSONObject("windGust")),
++                windDirectionDeg = wind?.optJSONObject("direction")?.number("degree"),
++                uvIndex = h.number("uvIndex"),
++                cloudCover = percent(h, "cloudCover"),
++            )
++        }.take(MAX_FORECAST_HOURS)
++
++        val temp = current.getJSONObject("temperature").getDouble("value")
++        val wind = current.optJSONObject("wind")
++        val place = if (requested.name == null) {
++            ProviderHttp.reverseGeocode(requested.latitude, requested.longitude)
++        } else {
++            null
++        }
++        return WeatherSnapshot(
++            locationName = requested.name ?: place?.first.orEmpty(),
++            region = place?.second.orEmpty(),
++            tempC = temp,
++            feelsLikeC = current.optJSONObject("feelsLike")?.number("value") ?: temp,
++            condition = condition(current),
++            conditionText = current.getJSONObject("condition").optString("text"),
++            isDay = isDay(now, daily),
++            humidity = percent(current, "humidity"),
++            windKph = speed(wind?.optJSONObject("speed")) ?: 0.0,
++            chanceOfRain = today.chanceOfRain,
++            highC = today.highC,
++            lowC = today.lowC,
++            hourly = hourly,
++            alerts = alerts,
++            updatedAt = now,
++            providerId = id,
++            extras = WeatherExtras(
++                pressureHpa = current.optJSONObject("pressure")?.number("value"),
++                visibilityKm = current.optJSONObject("visibility")?.number("value")?.div(1000),
++                dewPointC = current.optJSONObject("dewPoint")?.number("value"),
++                cloudCover = percent(current, "cloudCover"),
++                uvIndex = current.number("uvIndex"),
++                windGustKph = speed(current.optJSONObject("windGust")),
++                windDirectionDeg = wind?.optJSONObject("direction")?.number("degree"),
++                precipitationMm = current.optJSONObject("precipitation")?.optJSONObject("amount")?.number("value"),
++                sunriseMillis = today.sunriseMillis,
++                sunsetMillis = today.sunsetMillis,
++            ),
++            daily = daily,
++        )
++    }
++
++    private fun parseAlerts(json: JSONObject): List<WeatherAlert> {
++        val array = json.optJSONArray("alerts") ?: return emptyList()
++        return (0 until array.length()).mapNotNull { i ->
++            val a = array.getJSONObject(i)
++            if (a.optJSONObject("messageType")?.optString("code") == "cancel") return@mapNotNull null
++            val event = a.optJSONObject("eventType")?.optString("name").orEmpty()
++            val headline = a.optString("headline").ifBlank { event }
++            WeatherAlert(
++                id = "$id:${a.optString("id")}",
++                event = event.ifBlank { headline },
++                headline = headline,
++                severity = when (a.optString("severity")) {
++                    "minor" -> AlertSeverity.MINOR
++                    "moderate" -> AlertSeverity.MODERATE
++                    "severe" -> AlertSeverity.SEVERE
++                    "extreme" -> AlertSeverity.EXTREME
++                    else -> AlertSeverity.UNKNOWN
++                },
++                description = a.optString("description").trim(),
++                effectiveMillis = time(a.optString("effectiveTime")),
++                expiresMillis = time(a.optString("expireTime")),
++                source = a.optString("senderName").takeUnless { it.isBlank() || it == "null" },
++                knownLevel = when (a.optJSONObject("color")?.optString("code")) {
++                    "blue" -> AlertLevel.BLUE
++                    "yellow" -> AlertLevel.YELLOW
++                    "orange", "amber" -> AlertLevel.ORANGE
++                    "red" -> AlertLevel.RED
++                    else -> null
++                },
++            )
++        }
++    }
++
++    private fun language(): String {
++        val locale = Locale.getDefault()
++        val traditional = locale.script == "Hant" || locale.country in setOf("TW", "HK", "MO")
++        return if (locale.language == "zh" && traditional) "zh-hant" else ProviderHttp.language()
++    }
++
++    // The hourly data has no day or night flag, so it comes from sunrise and sunset.
++    private fun isDay(at: Long, daily: List<DailyForecast>): Boolean {
++        if (daily.any { it.sunriseMillis != null && it.sunsetMillis != null }) {
++            return daily.any { day ->
++                val rise = day.sunriseMillis
++                val set = day.sunsetMillis
++                rise != null && set != null && at >= rise && at < set
++            }
++        }
++        return Calendar.getInstance().apply { timeInMillis = at }.get(Calendar.HOUR_OF_DAY) in 6..18
++    }
++
++    private fun time(value: String?): Long? {
++        if (value.isNullOrBlank() || value == "null") return null
++        return try {
++            OffsetDateTime.parse(value).toInstant().toEpochMilli()
++        } catch (_: DateTimeParseException) {
++            null
++        }
++    }
++
++    private fun JSONObject.number(name: String): Double? = optDouble(name).takeUnless { it.isNaN() }
++
++    // Ratios arrive as 0..1.
++    private fun percent(json: JSONObject, name: String): Int? = json.number(name)?.let { (it * 100).roundToInt() }
++
++    private fun chance(json: JSONObject?): Int? = json?.optJSONObject("precipitation")?.let { percent(it, "probability") }
++
++    private fun speed(json: JSONObject?): Double? {
++        val value = json?.number("value") ?: return null
++        return if (json.optString("unit") == "m/s") value * 3.6 else value
++    }
++
++    private fun condition(json: JSONObject?): WeatherCondition =
++        when (json?.optJSONObject("condition")?.optString("code")?.toIntOrNull()) {
++            100, 150 -> WeatherCondition.CLEAR
++            101, 102, 103, 151, 152, 153 -> WeatherCondition.PARTLY_CLOUDY
++            104 -> WeatherCondition.CLOUDY
++            305, 309 -> WeatherCondition.DRIZZLE
++            300, 306, 314, 350, 399 -> WeatherCondition.RAIN
++            301, 307, 308, 310, 311, 312, 315, 316, 317, 318, 351 -> WeatherCondition.HEAVY_RAIN
++            302, 303, 304 -> WeatherCondition.THUNDERSTORM
++            313, 404, 405, 406, 456 -> WeatherCondition.SLEET
++            400, 401, 402, 403, 407, 408, 409, 410, 457, 499 -> WeatherCondition.SNOW
++            in 500..515 -> WeatherCondition.FOG
++            else -> WeatherCondition.UNKNOWN
++        }
++
++    companion object {
++        // Every account has its own API host, kept next to the keys so it stays out of backups.
++        const val HOST_PREF = "qweather_host"
++        private const val HOUR_MS = 60 * 60_000L
++        private const val DAY_MS = 24 * HOUR_MS
++    }
++}
+diff --git a/app/src/main/java/com/sameerasw/overcast/weather/provider/WeatherProvider.kt b/app/src/main/java/com/sameerasw/overcast/weather/provider/WeatherProvider.kt
+index fa4474e..6fd1b67 100644
+--- a/app/src/main/java/com/sameerasw/overcast/weather/provider/WeatherProvider.kt
++++ b/app/src/main/java/com/sameerasw/overcast/weather/provider/WeatherProvider.kt
+@@ -48,6 +48,7 @@ object WeatherProviders {
+         AccuWeatherProvider(),
+         WeatherChannelProvider(),
+         YandexWeatherProvider(),
++        QWeatherProvider(),
+     )
+ 
+     val default: WeatherProvider get() = all.first()
+diff --git a/app/src/main/res/values-zh-rCN/strings.xml b/app/src/main/res/values-zh-rCN/strings.xml
+index 91282be..bc80d1e 100644
+--- a/app/src/main/res/values-zh-rCN/strings.xml
++++ b/app/src/main/res/values-zh-rCN/strings.xml
+@@ -589,4 +589,7 @@
+     <string name="restore_message">这将替换当前设置和已保存的地点。此设备上的 API 密钥保持不变。</string>
+     <string name="restore_done">数据已恢复</string>
+     <string name="restore_failed">无法恢复此文件</string>
++    <string name="provider_about_qweather">和风天气的预报和官方预警，需要填写 API Host 和 API KEY。</string>
++    <string name="provider_attribution_qweather">数据来自和风天气</string>
++    <string name="weather_api_host_title">API Host</string>
+ </resources>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index fc68c16..8e3e258 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -920,4 +920,7 @@
+     <string name="ai_chatgpt_models_failed">Unable to retrieve available models. Try again.</string>
+     <string name="ai_chatgpt_revoke_failed">Signed out locally. Remote revocation could not be confirmed; manage access in ChatGPT.</string>
+     <string name="ai_chatgpt_browser_wait">Complete ChatGPT sign-in in your browser.</string>
++    <string name="provider_about_qweather">Forecasts and official warnings from QWeather. Needs your API host and API key.</string>
++    <string name="provider_attribution_qweather">Data from QWeather</string>
++    <string name="weather_api_host_title">API host</string>
+ </resources>
