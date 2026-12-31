@@ -1,5 +1,18 @@
+diff --git a/app/src/main/java/com/sameerasw/overcast/data/repository/SettingsRepository.kt b/app/src/main/java/com/sameerasw/overcast/data/repository/SettingsRepository.kt
+index e413133..bf8d24e 100644
+--- a/app/src/main/java/com/sameerasw/overcast/data/repository/SettingsRepository.kt
++++ b/app/src/main/java/com/sameerasw/overcast/data/repository/SettingsRepository.kt
+@@ -431,7 +431,7 @@ class SettingsRepository(
+ 
+     fun setAiBaseUrl(providerId: String, url: String?) = putString("${KEY_AI_BASE_URL}_$providerId", url?.trim().orEmpty())
+ 
+-    fun getAqiProvider(): String = getString(KEY_AQI_PROVIDER, AqiProviders.OPEN_METEO_ID) ?: AqiProviders.OPEN_METEO_ID
++    fun getAqiProvider(): String = getString(KEY_AQI_PROVIDER, AqiProviders.SOURCE_ID) ?: AqiProviders.SOURCE_ID
+     fun setAqiProvider(id: String) = putString(KEY_AQI_PROVIDER, id)
+ 
+     fun isMainSectionVisible(section: MainSection): Boolean = getBoolean(section.key, section.shownByDefault)
 diff --git a/app/src/main/java/com/sameerasw/overcast/ui/features/weather/LocationSettingsUI.kt b/app/src/main/java/com/sameerasw/overcast/ui/features/weather/LocationSettingsUI.kt
-index d7756a0..7c906bd 100644
+index d7756a0..d853086 100644
 --- a/app/src/main/java/com/sameerasw/overcast/ui/features/weather/LocationSettingsUI.kt
 +++ b/app/src/main/java/com/sameerasw/overcast/ui/features/weather/LocationSettingsUI.kt
 @@ -69,6 +69,7 @@ import com.sameerasw.overcast.weather.location.DeviceLocationSource
@@ -61,12 +74,129 @@ index d7756a0..7c906bd 100644
                              },
                          ) {
                              Text(stringResource(R.string.action_save))
+@@ -377,6 +399,8 @@ internal fun LocationSettingsUI() {
+             options = AqiProviders.all.map { (id, name) ->
+                 if (id == AqiProviders.OFF_ID) {
+                     ProviderOption(id, offLabel)
++                } else if (id == AqiProviders.SOURCE_ID) {
++                    ProviderOption(id, stringResource(R.string.aqi_follow_source))
+                 } else {
+                     ProviderOption(
+                         id = id,
+diff --git a/app/src/main/java/com/sameerasw/overcast/weather/aqi/AqiRepository.kt b/app/src/main/java/com/sameerasw/overcast/weather/aqi/AqiRepository.kt
+index 9b5e8e3..2cd504c 100644
+--- a/app/src/main/java/com/sameerasw/overcast/weather/aqi/AqiRepository.kt
++++ b/app/src/main/java/com/sameerasw/overcast/weather/aqi/AqiRepository.kt
+@@ -1,6 +1,12 @@
+ package com.sameerasw.overcast.weather.aqi
+ 
+ import android.content.Context
++import com.sameerasw.overcast.OvercastApp
++import com.sameerasw.overcast.data.repository.SettingsRepository
++import com.sameerasw.overcast.weather.provider.AirReading
++import com.sameerasw.overcast.weather.provider.AirSource
++import com.sameerasw.overcast.weather.provider.WeatherProviderException
++import com.sameerasw.overcast.weather.provider.WeatherProviders
+ import com.sameerasw.overcast.weather.WeatherRepository
+ import com.sameerasw.overcast.weather.model.WeatherLocation
+ import com.sameerasw.overcast.weather.provider.ProviderHttp
+@@ -81,10 +87,11 @@ enum class AqiCategory {
+ object AqiProviders {
+     const val OFF_ID = "off"
+     const val OPEN_METEO_ID = "openmeteo"
++    const val SOURCE_ID = "source"
+ 
+-    val all: List<Pair<String, String?>> = listOf(OFF_ID to null, OPEN_METEO_ID to "Open-Meteo")
++    val all: List<Pair<String, String?>> = listOf(OFF_ID to null, SOURCE_ID to null, OPEN_METEO_ID to "Open-Meteo")
+ 
+-    fun resolve(id: String?): String = all.firstOrNull { it.first == id }?.first ?: OPEN_METEO_ID
++    fun resolve(id: String?): String = all.firstOrNull { it.first == id }?.first ?: SOURCE_ID
+ }
+ 
+ object AqiRepository {
+@@ -100,12 +107,50 @@ object AqiRepository {
+ 
+     suspend fun current(context: Context, force: Boolean = false): AqiData {
+         val loc = WeatherRepository.lastKnownLocation(context) ?: throw AqiException("No location for AQI")
+-        val key = loc.query
++        val settings = SettingsRepository(context)
++        val key = "${loc.query}|${settings.getAqiProvider()}|${WeatherRepository.config(context).providerId}"
+         last?.takeIf { !force && it.key == key && System.currentTimeMillis() - it.at < MAX_AGE_MS }?.let { return it.data }
+         return at(loc, force).also { last = Cached(key, System.currentTimeMillis(), it) }
+     }
+ 
+     suspend fun at(location: WeatherLocation, force: Boolean = false): AqiData {
++        val reading = fromWeatherSource(location)
++        val base = try {
++            openMeteo(location, force)
++        } catch (e: AqiException) {
++            if (reading == null) throw e
++            AqiData(null, null, null, null, null)
++        }
++        if (reading?.aqi == null) return base
++        // China's scale differs from the US one, so the US forecast and European index are left out.
++        return base.copy(
++            aqi = reading.aqi,
++            pm25 = reading.pm25,
++            pm10 = reading.pm10,
++            ozone = reading.ozone,
++            no2 = reading.no2,
++            so2 = reading.so2,
++            co = reading.co,
++            euAqi = null,
++            forecast = emptyList(),
++        )
++    }
++
++    private suspend fun fromWeatherSource(location: WeatherLocation): AirReading? {
++        val context = OvercastApp.context
++        if (AqiProviders.resolve(SettingsRepository(context).getAqiProvider()) != AqiProviders.SOURCE_ID) return null
++        val config = WeatherRepository.config(context)
++        val source = WeatherProviders.byId(config.providerId) as? AirSource ?: return null
++        return try {
++            source.airQuality(location, config.apiKey)
++        } catch (_: WeatherProviderException) {
++            null
++        } catch (_: JSONException) {
++            null
++        }
++    }
++
++    private suspend fun openMeteo(location: WeatherLocation, force: Boolean): AqiData {
+         val lat = "%.2f".format(Locale.US, location.latitude)
+         val lon = "%.2f".format(Locale.US, location.longitude)
+         val url = "https://air-quality-api.open-meteo.com/v1/air-quality" +
+diff --git a/app/src/main/java/com/sameerasw/overcast/weather/provider/AirSource.kt b/app/src/main/java/com/sameerasw/overcast/weather/provider/AirSource.kt
+new file mode 100644
+index 0000000..b70f4aa
+--- /dev/null
++++ b/app/src/main/java/com/sameerasw/overcast/weather/provider/AirSource.kt
+@@ -0,0 +1,19 @@
++package com.sameerasw.overcast.weather.provider
++
++import com.sameerasw.overcast.weather.model.WeatherLocation
++
++// Concentrations are in µg/m³.
++data class AirReading(
++    val aqi: Int?,
++    val pm25: Double?,
++    val pm10: Double?,
++    val ozone: Double?,
++    val no2: Double?,
++    val so2: Double?,
++    val co: Double?,
++)
++
++// A weather provider that also reports China's AQI.
++interface AirSource {
++    suspend fun airQuality(location: WeatherLocation, apiKey: String?): AirReading?
++}
 diff --git a/app/src/main/java/com/sameerasw/overcast/weather/provider/CaiyunProvider.kt b/app/src/main/java/com/sameerasw/overcast/weather/provider/CaiyunProvider.kt
 new file mode 100644
-index 0000000..46044f4
+index 0000000..21972e4
 --- /dev/null
 +++ b/app/src/main/java/com/sameerasw/overcast/weather/provider/CaiyunProvider.kt
-@@ -0,0 +1,256 @@
+@@ -0,0 +1,274 @@
 +package com.sameerasw.overcast.weather.provider
 +
 +import com.sameerasw.overcast.OvercastApp
@@ -90,7 +220,7 @@ index 0000000..46044f4
 +import java.util.Locale
 +import kotlin.math.roundToInt
 +
-+class CaiyunProvider : WeatherProvider {
++class CaiyunProvider : WeatherProvider, AirSource {
 +    override val id = "caiyun"
 +    override val displayName = "彩云天气"
 +    override val requiresApiKey = true
@@ -115,6 +245,24 @@ index 0000000..46044f4
 +        } catch (e: JSONException) {
 +            throw WeatherProviderException(WeatherProviderException.Reason.BAD_RESPONSE, e.message)
 +        }
++    }
++
++    override suspend fun airQuality(location: WeatherLocation, apiKey: String?): AirReading? {
++        val token = apiKey?.trim().orEmpty()
++        if (token.isEmpty()) return null
++        val point = "%.4f,%.4f".format(Locale.US, location.longitude, location.latitude)
++        val url = "https://api.caiyunapp.com/v2.6/${ProviderHttp.encode(token)}/$point/realtime?unit=metric:v2"
++        val air = JSONObject(ProviderHttp.get(url)).optJSONObject("result")
++            ?.optJSONObject("realtime")?.optJSONObject("air_quality") ?: return null
++        return AirReading(
++            aqi = air.optJSONObject("aqi")?.number("chn")?.roundToInt(),
++            pm25 = air.number("pm25"),
++            pm10 = air.number("pm10"),
++            ozone = air.number("o3"),
++            no2 = air.number("no2"),
++            so2 = air.number("so2"),
++            co = air.number("co")?.times(1000),
++        )
 +    }
 +
 +    override suspend fun searchCities(query: String, apiKey: String?): List<CityResult> =
@@ -325,10 +473,10 @@ index 0000000..46044f4
 +}
 diff --git a/app/src/main/java/com/sameerasw/overcast/weather/provider/QWeatherProvider.kt b/app/src/main/java/com/sameerasw/overcast/weather/provider/QWeatherProvider.kt
 new file mode 100644
-index 0000000..390399e
+index 0000000..cc48807
 --- /dev/null
 +++ b/app/src/main/java/com/sameerasw/overcast/weather/provider/QWeatherProvider.kt
-@@ -0,0 +1,255 @@
+@@ -0,0 +1,286 @@
 +package com.sameerasw.overcast.weather.provider
 +
 +import com.sameerasw.overcast.OvercastApp
@@ -352,7 +500,7 @@ index 0000000..390399e
 +import java.util.Locale
 +import kotlin.math.roundToInt
 +
-+class QWeatherProvider : WeatherProvider {
++class QWeatherProvider : WeatherProvider, AirSource {
 +    override val id = "qweather"
 +    override val displayName = "和风天气"
 +    override val requiresApiKey = true
@@ -390,6 +538,37 @@ index 0000000..390399e
 +        } catch (e: JSONException) {
 +            throw WeatherProviderException(WeatherProviderException.Reason.BAD_RESPONSE, e.message)
 +        }
++    }
++
++    override suspend fun airQuality(location: WeatherLocation, apiKey: String?): AirReading? {
++        val key = apiKey?.trim().orEmpty()
++        val host = SettingsRepository(OvercastApp.context).getWeatherApiKey(HOST_PREF)
++            .orEmpty().trim().removePrefix("https://").removePrefix("http://").trimEnd('/')
++        if (key.isEmpty() || host.isEmpty()) return null
++        val point = "%.2f/%.2f".format(Locale.US, location.latitude, location.longitude)
++        val json = JSONObject(
++            ProviderHttp.get("https://$host/airquality/v1/current/$point?lang=${language()}", mapOf("X-QW-Api-Key" to key)),
++        )
++        val indexes = json.optJSONArray("indexes") ?: return null
++        val china = (0 until indexes.length()).map { indexes.getJSONObject(it) }
++            .firstOrNull { it.optString("code") == "cn-mee" } ?: return null
++        val pollutants = json.optJSONArray("pollutants")
++        val amounts = (0 until (pollutants?.length() ?: 0)).mapNotNull { i ->
++            val item = pollutants!!.getJSONObject(i)
++            val concentration = item.optJSONObject("concentration") ?: return@mapNotNull null
++            val value = concentration.number("value") ?: return@mapNotNull null
++            val factor = if (concentration.optString("unit").startsWith("mg")) 1000 else 1
++            item.optString("code") to value * factor
++        }.toMap()
++        return AirReading(
++            aqi = china.number("aqi")?.roundToInt(),
++            pm25 = amounts["pm2p5"],
++            pm10 = amounts["pm10"],
++            ozone = amounts["o3"],
++            no2 = amounts["no2"],
++            so2 = amounts["so2"],
++            co = amounts["co"],
++        )
 +    }
 +
 +    override suspend fun searchCities(query: String, apiKey: String?): List<CityResult> =
@@ -613,10 +792,10 @@ index fa4474e..8a79d1c 100644
      val default: WeatherProvider get() = all.first()
 diff --git a/app/src/main/java/com/sameerasw/overcast/weather/provider/XiaomiProvider.kt b/app/src/main/java/com/sameerasw/overcast/weather/provider/XiaomiProvider.kt
 new file mode 100644
-index 0000000..fcb9070
+index 0000000..abf901b
 --- /dev/null
 +++ b/app/src/main/java/com/sameerasw/overcast/weather/provider/XiaomiProvider.kt
-@@ -0,0 +1,234 @@
+@@ -0,0 +1,250 @@
 +package com.sameerasw.overcast.weather.provider
 +
 +import com.sameerasw.overcast.OvercastApp
@@ -642,7 +821,7 @@ index 0000000..fcb9070
 +import kotlin.math.roundToInt
 +
 +// The public interface behind Xiaomi Weather. It is undocumented and covers mainland China cities.
-+class XiaomiProvider : WeatherProvider {
++class XiaomiProvider : WeatherProvider, AirSource {
 +    override val id = "xiaomi"
 +    override val displayName = "小米天气"
 +    override val requiresApiKey = false
@@ -651,21 +830,37 @@ index 0000000..fcb9070
 +    override val attributionRes = R.string.provider_attribution_xiaomi
 +    override val hasAlerts = true
 +
-+    override suspend fun fetch(location: WeatherLocation, apiKey: String?): WeatherSnapshot {
++    override suspend fun fetch(location: WeatherLocation, apiKey: String?): WeatherSnapshot = try {
++        val (city, json) = load(location)
++        parse(json, city, location)
++    } catch (e: JSONException) {
++        throw WeatherProviderException(WeatherProviderException.Reason.BAD_RESPONSE, e.message)
++    }
++
++    override suspend fun airQuality(location: WeatherLocation, apiKey: String?): AirReading? {
++        val air = load(location).second.optJSONObject("aqi") ?: return null
++        return AirReading(
++            aqi = air.number("aqi")?.roundToInt(),
++            pm25 = air.number("pm25"),
++            pm10 = air.number("pm10"),
++            ozone = air.number("o3"),
++            no2 = air.number("no2"),
++            so2 = air.number("so2"),
++            co = air.number("co")?.times(1000),
++        )
++    }
++
++    private suspend fun load(location: WeatherLocation): Pair<JSONObject, JSONObject> {
 +        val latitude = "%.3f".format(Locale.US, location.latitude)
 +        val longitude = "%.3f".format(Locale.US, location.longitude)
-+        return try {
-+            val cities = JSONArray(ProviderHttp.get("$BASE/location/city/geo?latitude=$latitude&longitude=$longitude&locale=zh_cn"))
-+            val city = (0 until cities.length()).map { cities.getJSONObject(it) }
-+                .firstOrNull { it.optString("locationKey").startsWith("weathercn:") }
-+                ?: throw WeatherProviderException(WeatherProviderException.Reason.BAD_RESPONSE, "小米天气不支持该位置")
-+            val key = ProviderHttp.encode(city.getString("locationKey"))
-+            val url = "$BASE/weather/all?latitude=$latitude&longitude=$longitude&locationKey=$key" +
-+                "&days=15&appKey=weather20151024&sign=zUFJoAR2ZVrDy1vF3D07&isGlobal=false&isLocated=true&locale=zh_cn"
-+            parse(JSONObject(ProviderHttp.get(url)), city, location)
-+        } catch (e: JSONException) {
-+            throw WeatherProviderException(WeatherProviderException.Reason.BAD_RESPONSE, e.message)
-+        }
++        val cities = JSONArray(ProviderHttp.get("$BASE/location/city/geo?latitude=$latitude&longitude=$longitude&locale=zh_cn"))
++        val city = (0 until cities.length()).map { cities.getJSONObject(it) }
++            .firstOrNull { it.optString("locationKey").startsWith("weathercn:") }
++            ?: throw WeatherProviderException(WeatherProviderException.Reason.BAD_RESPONSE, "小米天气不支持该位置")
++        val key = ProviderHttp.encode(city.getString("locationKey"))
++        val url = "$BASE/weather/all?latitude=$latitude&longitude=$longitude&locationKey=$key" +
++            "&days=15&appKey=weather20151024&sign=zUFJoAR2ZVrDy1vF3D07&isGlobal=false&isLocated=true&locale=zh_cn"
++        return city to JSONObject(ProviderHttp.get(url))
 +    }
 +
 +    override suspend fun searchCities(query: String, apiKey: String?): List<CityResult> =
@@ -851,11 +1046,29 @@ index 0000000..fcb9070
 +        )
 +    }
 +}
+diff --git a/app/src/main/java/com/sameerasw/overcast/weather/radar/RadarRepository.kt b/app/src/main/java/com/sameerasw/overcast/weather/radar/RadarRepository.kt
+index 4370767..7e04469 100644
+--- a/app/src/main/java/com/sameerasw/overcast/weather/radar/RadarRepository.kt
++++ b/app/src/main/java/com/sameerasw/overcast/weather/radar/RadarRepository.kt
+@@ -27,10 +27,11 @@ object RadarProviders {
+     val all: List<Pair<String, String?>> = listOf(
+         OFF_ID to null,
+         RAINVIEWER_ID to "RainViewer",
+-        OPENWEATHERMAP_ID to "OpenWeatherMap",
+     )
+ 
+-    fun resolve(id: String?): String = all.firstOrNull { it.first == id }?.first ?: OFF_ID
++    // OpenWeatherMap is no longer offered, so an old choice of it moves to RainViewer.
++    fun resolve(id: String?): String =
++        if (id == OPENWEATHERMAP_ID) RAINVIEWER_ID else all.firstOrNull { it.first == id }?.first ?: OFF_ID
+ }
+ 
+ // Positions and sizes are in radar-tile units from the top-left of the grid.
 diff --git a/app/src/main/res/values-zh-rCN/strings.xml b/app/src/main/res/values-zh-rCN/strings.xml
-index 91282be..fd8eb20 100644
+index 91282be..5fda621 100644
 --- a/app/src/main/res/values-zh-rCN/strings.xml
 +++ b/app/src/main/res/values-zh-rCN/strings.xml
-@@ -589,4 +589,11 @@
+@@ -589,4 +589,13 @@
      <string name="restore_message">这将替换当前设置和已保存的地点。此设备上的 API 密钥保持不变。</string>
      <string name="restore_done">数据已恢复</string>
      <string name="restore_failed">无法恢复此文件</string>
@@ -866,12 +1079,14 @@ index 91282be..fd8eb20 100644
 +    <string name="provider_attribution_caiyun">数据来自彩云天气</string>
 +    <string name="provider_about_xiaomi">小米天气数据，仅支持中国大陆城市，无需密钥。</string>
 +    <string name="provider_attribution_xiaomi">数据来自小米天气</string>
++    <string name="aqi_follow_source">跟随天气数据源</string>
++    <string name="weather_fill_gaps_title">用其他数据源补全缺失数据</string>
  </resources>
 diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
-index fc68c16..c3adde9 100644
+index fc68c16..2f1b1ca 100644
 --- a/app/src/main/res/values/strings.xml
 +++ b/app/src/main/res/values/strings.xml
-@@ -920,4 +920,11 @@
+@@ -920,4 +920,12 @@
      <string name="ai_chatgpt_models_failed">Unable to retrieve available models. Try again.</string>
      <string name="ai_chatgpt_revoke_failed">Signed out locally. Remote revocation could not be confirmed; manage access in ChatGPT.</string>
      <string name="ai_chatgpt_browser_wait">Complete ChatGPT sign-in in your browser.</string>
@@ -882,4 +1097,5 @@ index fc68c16..c3adde9 100644
 +    <string name="provider_attribution_caiyun">Data from Caiyun</string>
 +    <string name="provider_about_xiaomi">Xiaomi Weather data for mainland China. No key needed.</string>
 +    <string name="provider_attribution_xiaomi">Data from Xiaomi Weather</string>
++    <string name="aqi_follow_source">Follow weather source</string>
  </resources>
